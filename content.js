@@ -1,8 +1,19 @@
-// Returns the handle (username) from the current URL, or null if not found
-function getHandleFromURL() {
-  const url = window.location.href;
-  const match = url.match(/@(\w+)/);
-  return match ? match[1] : null;
+// Attribute marking the elements this extension adds; its value is the design ID they describe
+const PANEL_ATTRIBUTE = 'data-mw-assistant-id';
+
+// Works out which kind of page a URL path points at. The language prefix is optional and MakerWorld
+// supports many of them ("en", "de", "zh-tw", ...). Model paths may end in a slug: /en/models/123-name
+// Sorting or filtering the designs of a maker turns the "@" in the URL into "%40".
+function parsePage(pathname) {
+  const match = pathname.match(/^(?:\/([a-z]{2}(?:-[a-z]{2,4})?))?\/(?:(?:@|%40)([^/]+)|models\/(\d+))/i);
+  if (!match) {
+    return null;
+  }
+
+  const lang = match[1] || 'en';
+  return match[2]
+    ? { type: 'maker', lang, handle: decodeURIComponent(match[2]) }
+    : { type: 'model', lang, modelId: Number(match[3]) };
 }
 
 // Calculates the reward points based on download and print counts
@@ -27,7 +38,7 @@ function calculatePoints(downloadCount, printCount) {
 function calculatePrintProfileScore(design) {
   let totalPoints = 0;
 
-  design.instances.forEach((instance) => {
+  (design.instances || []).forEach((instance) => {
     const averageRating = instance.ratingScoreTotal / instance.ratingCount;
 
     if (instance.instanceCreator.uid === design.designCreator.uid && averageRating >= 4) {
@@ -51,17 +62,25 @@ function calculatePrintProfileScore(design) {
   return totalPoints;
 }
 
-// Function to create an SVG element from SVG content in a file
-function createSvgElementFromFile(svgFilePath, iconClasses, tooltipText, callback) {
-  const fullSvgFilePath = chrome.runtime.getURL(svgFilePath);
+const svgCache = new Map();
 
-  fetch(fullSvgFilePath)
-    .then((response) => {
+// Loads the content of an SVG file, fetching each file only once
+function loadSvg(svgFilePath) {
+  if (!svgCache.has(svgFilePath)) {
+    const svgContent = fetch(chrome.runtime.getURL(svgFilePath)).then((response) => {
       if (!response.ok) {
         throw new Error(`Network response was not ok, status: ${response.status}`);
       }
       return response.text();
-    })
+    });
+    svgCache.set(svgFilePath, svgContent);
+  }
+  return svgCache.get(svgFilePath);
+}
+
+// Function to create an SVG element from SVG content in a file
+function createSvgElementFromFile(svgFilePath, iconClasses, tooltipText, callback) {
+  loadSvg(svgFilePath)
     .then((svgContent) => {
       const svgElement = new DOMParser().parseFromString(svgContent, 'image/svg+xml').documentElement;
       svgElement.setAttribute('class', iconClasses);
@@ -119,164 +138,208 @@ function createButtonElementWithIcon(svgFilePath, buttonText, onClickCallback) {
   const textNode = document.createTextNode(buttonText);
   button.appendChild(textNode);
 
-  button.onclick = onClickCallback;
+  button.type = 'button';
+  button.onclick = (event) => {
+    // Keep the click from also triggering the site's own card handlers
+    event.preventDefault();
+    event.stopPropagation();
+    onClickCallback();
+  };
 
   return button;
 }
 
-// Updates the design card on the page with additional information
-async function updateCardOnPage(design) {
-  const selectedRegion = await getStoredRegion();
-  const { points, rate, symbol } = getConversionRate(selectedRegion);
-
+// Calculates the reward points of a design and their approximate gift card value
+function calculateRewards(design, region) {
+  const { points, rate } = getConversionRate(region);
   const downloadPoints = calculatePoints(design.downloadCount, design.printCount);
   const printProfilePoints = calculatePrintProfileScore(design);
-  const totalPoints = downloadPoints + printProfilePoints;
-  const dollarValue = ((totalPoints / points) * rate).toFixed(2);
-  const totalDownloads = design.downloadCount + design.printCount * 2;
 
-  const linkSelector = `a[href="/${getCurrentLanguage()}/models/${design.id}"]`;
-  const linkElement = document.querySelector(linkSelector);
+  return {
+    downloadPoints,
+    printProfilePoints,
+    dollarValue: (((downloadPoints + printProfilePoints) / points) * rate).toFixed(2),
+    totalDownloads: design.downloadCount + design.printCount * 2,
+  };
+}
 
-  if (linkElement && !linkElement.hasAttribute('data-processed')) {
-    const cardContainer = linkElement.parentElement;
-
-    if (cardContainer) {
-      linkElement.setAttribute('data-processed', 'true');
-
-      const gridContainer = document.createElement('div');
-      gridContainer.style.display = 'grid';
-      gridContainer.style.gridTemplateColumns = '1fr 1fr';
-      gridContainer.style.marginLeft = '12px';
-      gridContainer.style.marginRight = '12px';
-      gridContainer.style.gap = '8px';
-
-      const defaultInstance = design.instances.find((instance) => instance.isDefault);
-      const defaultInstanceId = defaultInstance ? defaultInstance.id : null;
-
-      const openButton = createButtonElementWithIcon('icons/open.svg', 'Open', () => {
-        if (defaultInstanceId) {
-          const apiUrl = `${window.location.origin}/api/v1/design-service/instance/${defaultInstanceId}/f3mf?type=download`;
-          fetch(apiUrl)
-            .then((response) => response.json())
-            .then((data) => {
-              const openUrl = `bambustudio://open?file=${encodeURIComponent(data.url)}&name=${encodeURIComponent(
-                data.name
-              )}`;
-              window.location.href = openUrl;
-            })
-            .catch((error) => {
-              console.error('Error fetching instance details:', error);
-            });
-        } else {
-          console.error('Default instance ID not found');
-        }
-      });
-      openButton.style.gridArea = '1 / 1 / 2 / 2';
-      gridContainer.appendChild(openButton);
-
-      const downloadButton = createButtonElementWithIcon('icons/download.svg', 'Download', () => {
-        if (defaultInstanceId) {
-          const apiUrl = `${window.location.origin}/api/v1/design-service/instance/${defaultInstanceId}/f3mf?type=download`;
-          fetch(apiUrl)
-            .then((response) => response.json())
-            .then((data) => {
-              window.location.href = data.url;
-            })
-            .catch((error) => {
-              console.error('Error fetching instance details:', error);
-            });
-        } else {
-          console.error('Default instance ID not found');
-        }
-      });
-      downloadButton.style.gridArea = '1 / 2 / 2 / 3';
-      downloadButton.style.justifySelf = 'end';
-      gridContainer.appendChild(downloadButton);
-
-      const monetaryValueElement = createStyledElementWithIcon(
-        'icons/money.svg',
-        'fa-money-class',
-        'Monetary Value',
-        `${dollarValue}`
-      );
-      monetaryValueElement.style.justifySelf = 'start';
-      gridContainer.appendChild(monetaryValueElement);
-
-      if (design.hotScore && design.hotScore > 0) {
-        const hotScoreElement = createStyledElementWithIcon(
-          'icons/hot.svg',
-          'fa-hot-class',
-          'Hot Score',
-          design.hotScore,
-          'score'
-        );
-        hotScoreElement.style.justifySelf = 'end';
-        gridContainer.appendChild(hotScoreElement);
-      } else {
-        const emptyDiv = document.createElement('div');
-        gridContainer.appendChild(emptyDiv);
-      }
-
-      const downloadRewardsElement = createStyledElementWithIcon(
-        'icons/download.svg',
-        'fa-download-class',
-        'Download Rewards',
-        downloadPoints,
-        'points'
-      );
-      downloadRewardsElement.style.justifySelf = 'start';
-
-      const printProfileRewardsElement = createStyledElementWithIcon(
-        'icons/print.svg',
-        'fa-download-class',
-        'Profile Rewards',
-        printProfilePoints,
-        'points'
-      );
-      printProfileRewardsElement.style.justifySelf = 'end';
-
-      gridContainer.appendChild(downloadRewardsElement);
-      gridContainer.appendChild(printProfileRewardsElement);
-
-      const progressBarContainer = document.createElement('div');
-      progressBarContainer.style.width = '100%';
-      progressBarContainer.style.backgroundColor = '#e0e0e0';
-      progressBarContainer.style.borderRadius = '8px';
-      progressBarContainer.style.height = '10px';
-
-      const progressBar = document.createElement('div');
-      progressBar.style.height = '10px';
-      progressBar.style.backgroundColor = '#4CAF50';
-      progressBar.style.borderRadius = '8px';
-      progressBar.style.width = '0%';
-
-      progressBarContainer.appendChild(progressBar);
-
-      const downloadsRemaining = document.createElement('span');
-      downloadsRemaining.style.fontSize = '12px';
-      downloadsRemaining.style.color = '#898989';
-      downloadsRemaining.style.paddingLeft = '8px';
-
-      updateProgressBar(progressBar, totalDownloads, downloadsRemaining);
-
-      gridContainer.appendChild(progressBarContainer);
-      gridContainer.appendChild(downloadsRemaining);
-
-      cardContainer.appendChild(gridContainer);
-
-      if (design.contest && design.contest.contestName) {
-        const contestElement = createStyledElementWithIcon(
-          'icons/contest.svg',
-          'fa-contest-class',
-          'Contest',
-          design.contest.contestName
-        );
-        contestElement.style.gridColumn = '1 / -1';
-        gridContainer.appendChild(contestElement);
-      }
+// Requests the 3MF of the design's default print profile and passes its details to the callback
+async function fetchDefaultInstanceFile(design, callback) {
+  try {
+    const defaultInstance = (design.instances || []).find((instance) => instance.isDefault);
+    const instanceId = design.defaultInstanceId || defaultInstance?.id;
+    if (!instanceId) {
+      throw new Error('Default instance ID not found');
     }
+
+    const response = await fetch(
+      `${window.location.origin}/api/v1/design-service/instance/${instanceId}/f3mf?type=download`
+    );
+    const data = await response.json();
+    if (!response.ok || !data.url) {
+      throw new Error(`No download URL returned, status: ${response.status}`);
+    }
+
+    callback(data);
+  } catch (error) {
+    // MakerWorld can refuse direct requests (signed out, verification needed), so fall back to the model page
+    console.error('Error fetching instance details:', error);
+    window.location.href = `${window.location.origin}/${currentPage?.lang || 'en'}/models/${design.id}`;
   }
+}
+
+function createProgressElements(totalDownloads) {
+  const progressBarContainer = document.createElement('div');
+  progressBarContainer.style.width = '100%';
+  progressBarContainer.style.backgroundColor = '#e0e0e0';
+  progressBarContainer.style.borderRadius = '8px';
+  progressBarContainer.style.height = '10px';
+
+  const progressBar = document.createElement('div');
+  progressBar.style.height = '10px';
+  progressBar.style.backgroundColor = '#4CAF50';
+  progressBar.style.borderRadius = '8px';
+  progressBar.style.width = '0%';
+  progressBarContainer.appendChild(progressBar);
+
+  const downloadsRemaining = document.createElement('span');
+  downloadsRemaining.style.fontSize = '12px';
+  downloadsRemaining.style.color = '#898989';
+  downloadsRemaining.style.paddingLeft = '8px';
+
+  updateProgressBar(progressBar, totalDownloads, downloadsRemaining);
+
+  return [progressBarContainer, downloadsRemaining];
+}
+
+// Creates the panel with additional information shown on a design card
+function createCardPanel(design, region) {
+  const { downloadPoints, printProfilePoints, dollarValue, totalDownloads } = calculateRewards(design, region);
+
+  const gridContainer = document.createElement('div');
+  gridContainer.setAttribute(PANEL_ATTRIBUTE, design.id);
+  gridContainer.style.display = 'grid';
+  gridContainer.style.gridTemplateColumns = '1fr 1fr';
+  gridContainer.style.margin = '8px 12px';
+  gridContainer.style.gap = '8px';
+
+  const openButton = createButtonElementWithIcon('icons/open.svg', 'Open', () => {
+    fetchDefaultInstanceFile(design, (data) => {
+      window.location.href = `bambustudio://open?file=${encodeURIComponent(data.url)}&name=${encodeURIComponent(
+        data.name
+      )}`;
+    });
+  });
+  openButton.style.gridArea = '1 / 1 / 2 / 2';
+  gridContainer.appendChild(openButton);
+
+  const downloadButton = createButtonElementWithIcon('icons/download.svg', 'Download', () => {
+    fetchDefaultInstanceFile(design, (data) => {
+      window.location.href = data.url;
+    });
+  });
+  downloadButton.style.gridArea = '1 / 2 / 2 / 3';
+  downloadButton.style.justifySelf = 'end';
+  gridContainer.appendChild(downloadButton);
+
+  const monetaryValueElement = createStyledElementWithIcon(
+    'icons/money.svg',
+    'fa-money-class',
+    'Monetary Value',
+    `${dollarValue}`
+  );
+  monetaryValueElement.style.justifySelf = 'start';
+  gridContainer.appendChild(monetaryValueElement);
+
+  if (design.hotScore && design.hotScore > 0) {
+    const hotScoreElement = createStyledElementWithIcon(
+      'icons/hot.svg',
+      'fa-hot-class',
+      'Hot Score',
+      design.hotScore,
+      'score'
+    );
+    hotScoreElement.style.justifySelf = 'end';
+    gridContainer.appendChild(hotScoreElement);
+  } else {
+    gridContainer.appendChild(document.createElement('div'));
+  }
+
+  const downloadRewardsElement = createStyledElementWithIcon(
+    'icons/download.svg',
+    'fa-download-class',
+    'Download Rewards',
+    downloadPoints,
+    'points'
+  );
+  downloadRewardsElement.style.justifySelf = 'start';
+
+  const printProfileRewardsElement = createStyledElementWithIcon(
+    'icons/print.svg',
+    'fa-download-class',
+    'Profile Rewards',
+    printProfilePoints,
+    'points'
+  );
+  printProfileRewardsElement.style.justifySelf = 'end';
+
+  gridContainer.append(downloadRewardsElement, printProfileRewardsElement, ...createProgressElements(totalDownloads));
+
+  if (design.contest && design.contest.contestName) {
+    const contestElement = createStyledElementWithIcon(
+      'icons/contest.svg',
+      'fa-contest-class',
+      'Contest',
+      design.contest.contestName
+    );
+    contestElement.style.gridColumn = '1 / -1';
+    gridContainer.appendChild(contestElement);
+  }
+
+  return gridContainer;
+}
+
+// Creates the panel with additional information shown on a model page
+function createModelPanel(design, region) {
+  const { downloadPoints, printProfilePoints, dollarValue, totalDownloads } = calculateRewards(design, region);
+
+  const panel = document.createElement('div');
+  panel.setAttribute(PANEL_ATTRIBUTE, design.id);
+  panel.style.padding = '12px 24px';
+
+  const rewardsContainer = document.createElement('div');
+  rewardsContainer.style.display = 'flex';
+  rewardsContainer.style.justifyContent = 'space-between';
+  rewardsContainer.style.alignItems = 'center';
+  rewardsContainer.style.marginBottom = '8px';
+  rewardsContainer.append(
+    createStyledElementWithIcon(
+      'icons/download.svg',
+      'fa-download-class',
+      'Download Rewards',
+      downloadPoints,
+      'points'
+    ),
+    createStyledElementWithIcon(
+      'icons/print.svg',
+      'fa-print-class',
+      'Print Profile Rewards',
+      printProfilePoints,
+      'points'
+    ),
+    createStyledElementWithIcon('icons/money.svg', 'fa-money-class', 'Monetary Value', `${dollarValue}`)
+  );
+  panel.appendChild(rewardsContainer);
+
+  if (design.contest && design.contest.contestName) {
+    panel.appendChild(
+      createStyledElementWithIcon('icons/contest.svg', 'fa-contest-class', 'Contest', design.contest.contestName)
+    );
+  }
+
+  panel.append(...createProgressElements(totalDownloads));
+
+  return panel;
 }
 
 function updateProgressBar(progressBar, totalDownloads, downloadsRemaining) {
@@ -321,31 +384,6 @@ function updateProgressBar(progressBar, totalDownloads, downloadsRemaining) {
     }
   }
 }
-let isFetchingMakerData = false;
-let mergedData = [];
-
-async function handleMakerPage(handle, lang) {
-  try {
-    if (isFetchingMakerData) {
-      console.log('Already fetching maker data. Exiting to prevent duplicates.');
-      return;
-    }
-
-    isFetchingMakerData = true;
-
-    const makerData = await fetchAndExtractMakerData(handle, lang);
-    mergedData = await fetchAndMergeLikes(handle, makerData, lang);
-
-    mergedData.forEach(updateCardOnPage);
-
-    setupMutationObserver();
-  } catch (error) {
-    console.error('Error handling maker page data:', error);
-  } finally {
-    isFetchingMakerData = false;
-  }
-}
-
 async function getStoredRegion() {
   return new Promise((resolve) => {
     chrome.storage.local.get('selectedRegion', (data) => {
@@ -369,255 +407,201 @@ function getConversionRate(region) {
   return rates[region] || rates['Global'];
 }
 
-function setupMutationObserver() {
-  const observer = new MutationObserver((mutationsList, observer) => {
-    for (const mutation of mutationsList) {
-      if (mutation.type === 'childList') {
-        const newDesigns = document.querySelectorAll('[data-trackid*="from_uploads"]:not([data-processed="true"])');
-        newDesigns.forEach((designElement) => {
-          designElement.setAttribute('data-processed', 'true');
-          const trackId = designElement.getAttribute('data-trackid');
-          const designId = trackId.split('_')[0];
-
-          const designData = mergedData.find((d) => d.id === parseInt(designId, 10));
-          if (designData) {
-            updateCardOnPage(designData);
-          } else {
-            console.warn('Design data not found for ID:', designId);
-          }
-        });
-      }
-    }
-  });
-
-  const config = { childList: true, subtree: true };
-  const container = document.querySelector('.user_adapt_padding');
-  if (container) {
-    observer.observe(container, config);
-  } else {
-    console.error('Could not find the container to observe.');
+async function fetchJson(path) {
+  const response = await fetch(`${window.location.origin}${path}`);
+  if (!response.ok) {
+    throw new Error(`Error fetching ${path}: ${response.status}`);
   }
+  return response.json();
 }
 
-async function fetchAndExtractMakerData(handle, lang) {
-  const domain = window.location.origin;
-
-  const initialResponse = await fetch(`${domain}/${lang}/@${handle}`);
-  if (!initialResponse.ok) {
-    throw new Error(`Error fetching maker page data: ${initialResponse.status}`);
-  }
-
-  const htmlString = await initialResponse.text();
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(htmlString, 'text/html');
+// Returns the data MakerWorld embeds in its pages
+function readPageProps(doc) {
   const scriptTag = doc.getElementById('__NEXT_DATA__');
+  return JSON.parse(scriptTag?.textContent || '{}').props?.pageProps || {};
+}
 
-  if (!scriptTag) {
-    throw new Error('Could not find the __NEXT_DATA__ script tag in the fetched page.');
+// Returns the page data for which isMatch is true. The current document only has the data of the page that
+// was opened first, so after navigating within the site the page has to be fetched.
+async function getPageProps(path, isMatch) {
+  const loadedProps = readPageProps(document);
+  if (isMatch(loadedProps)) {
+    return loadedProps;
   }
 
-  const pageData = JSON.parse(scriptTag.textContent || '{}');
-  const userId = pageData.props?.pageProps?.userInfo?.uid;
-
-  if (!userId) {
-    throw new Error('User ID not found in page data.');
+  const response = await fetch(`${window.location.origin}${path}`);
+  if (!response.ok) {
+    throw new Error(`Error fetching page data: ${response.status}`);
   }
 
-  let offset = 0;
+  const fetchedProps = readPageProps(new DOMParser().parseFromString(await response.text(), 'text/html'));
+  if (!isMatch(fetchedProps)) {
+    throw new Error(`Page data not found for ${path}`);
+  }
+  return fetchedProps;
+}
+
+// Reads a paged list, passing each page of results to onHits. Stops early when onHits returns false.
+async function fetchAllPages(path, onHits) {
   const limit = 20;
-  let allDesigns = [];
-  let totalFetched = 0;
-  let totalAvailable = 0;
+  let offset = 0;
+  let total = 0;
 
   do {
-    const designResponse = await fetch(
-      `${domain}/api/v1/design-service/published/${userId}/design?handle=@${handle}&limit=${limit}&offset=${offset}&lang=${lang}`
-    );
-    if (!designResponse.ok) {
-      throw new Error(`Error fetching designs: ${designResponse.status}`);
+    const data = await fetchJson(`${path}&limit=${limit}&offset=${offset}`);
+    const hits = data.hits || [];
+    if (hits.length === 0 || onHits(hits) === false) {
+      return;
     }
-
-    const designData = await designResponse.json();
-    allDesigns = allDesigns.concat(designData.hits);
-    totalAvailable = designData.total;
-    totalFetched += designData.hits.length;
-    offset += limit;
-  } while (totalFetched < totalAvailable);
-
-  return allDesigns;
+    total = data.total;
+    offset += hits.length;
+  } while (offset < total);
 }
 
-async function fetchAndMergeLikes(handle, makerData, lang) {
-  let offset = 0;
-  let allLikesData = [];
-  const domain = window.location.origin;
-
-  while (true) {
-    try {
-      const response = await fetch(
-        `${domain}/api/v1/design-service/my/design/like?handle=@${handle}&limit=20&offset=${offset}&lang=${lang}`
-      );
-      if (!response.ok) {
-        throw new Error(`Error fetching likes data: ${response.status}`);
-      }
-
-      const likesData = await response.json();
-      allLikesData = allLikesData.concat(likesData.hits);
-
-      if (allLikesData.length >= likesData.total) {
-        break;
-      }
-
-      offset += likesData.hits.length;
-    } catch (error) {
-      console.error('Error fetching or merging likes data:', error);
-      return makerData;
-    }
+// Adds the hot score, which MakerWorld only returns in the visitor's own list of liked designs
+async function addHotScores(page) {
+  const missing = new Set([...page.designs.values()].filter((design) => design.hasLike).map((design) => design.id));
+  if (missing.size === 0) {
+    return;
   }
 
-  return mergeLikesIntoMakerData(makerData, allLikesData);
+  const query = `handle=@${encodeURIComponent(page.handle)}&lang=${page.lang}`;
+  await fetchAllPages(`/api/v1/design-service/my/design/like?${query}`, (hits) => {
+    hits.forEach((like) => {
+      const design = page.designs.get(like.id);
+      if (design && missing.delete(like.id) && like.hotScore > 0) {
+        design.hotScore = like.hotScore;
+        // Drop the panels already shown for this design so they are rebuilt with the score
+        document.querySelectorAll(`[${PANEL_ATTRIBUTE}="${design.id}"]`).forEach((panel) => panel.remove());
+      }
+    });
+    renderPage();
+    return page === currentPage && missing.size > 0;
+  });
 }
 
-function mergeLikesIntoMakerData(makerData, likesData) {
-  makerData.forEach((model) => {
-    const likeEntry = likesData.find((like) => like.id === model.id);
-    if (likeEntry) {
-      model.hotScore = likeEntry.hotScore;
-    }
+async function loadMakerPage(page) {
+  const { userInfo } = await getPageProps(
+    `/${page.lang}/@${encodeURIComponent(page.handle)}`,
+    (props) => props.userInfo?.uid && props.userInfo.handle?.toLowerCase() === page.handle.toLowerCase()
+  );
+  const query = `handle=@${encodeURIComponent(page.handle)}&lang=${page.lang}`;
+
+  await fetchAllPages(`/api/v1/design-service/published/${userInfo.uid}/design?${query}`, (hits) => {
+    hits.forEach((design) => page.designs.set(design.id, design));
+    renderPage();
+    return page === currentPage;
   });
 
-  return makerData;
+  if (page === currentPage) {
+    await addHotScores(page);
+  }
 }
 
-function handleModelPage(modelId, lang) {
-  const domain = window.location.origin;
-  fetch(`${domain}/${lang}/models/${modelId}`)
-    .then((response) => response.text())
-    .then(async (htmlString) => {
-      const parser = new DOMParser();
-      const doc = parser.parseFromString(htmlString, 'text/html');
-      const scriptTag = doc.getElementById('__NEXT_DATA__');
-      if (!scriptTag) {
-        throw new Error('Could not find the __NEXT_DATA__ script tag in the fetched page.');
-      }
-      const pageData = JSON.parse(scriptTag.textContent || '{}');
-      const modelData = pageData.props?.pageProps?.design;
-      if (modelData && modelData.id.toString() === modelId) {
-        const downloadPoints = calculatePoints(modelData.downloadCount, modelData.printCount);
-        const printProfilePoints = calculatePrintProfileScore(modelData);
-        const totalPoints = downloadPoints + printProfilePoints;
-        const selectedRegion = await getStoredRegion();
-        const { points, rate, symbol } = getConversionRate(selectedRegion);
-
-        const dollarValue = ((totalPoints / points) * rate).toFixed(2);
-
-        const modelInfoContainer = document.querySelector('.model_info');
-        if (modelInfoContainer) {
-          const rewardsContainer = document.createElement('div');
-          rewardsContainer.style.display = 'flex';
-          rewardsContainer.style.justifyContent = 'space-between';
-          rewardsContainer.style.alignItems = 'center';
-          rewardsContainer.style.marginBottom = '8px';
-
-          const downloadRewardsElement = createStyledElementWithIcon(
-            'icons/download.svg',
-            'fa-download-class',
-            'Download Rewards',
-            downloadPoints,
-            'points'
-          );
-          const printProfileRewardsElement = createStyledElementWithIcon(
-            'icons/print.svg',
-            'fa-print-class',
-            'Print Profile Rewards',
-            printProfilePoints,
-            'points'
-          );
-          const monetaryValueElement = createStyledElementWithIcon(
-            'icons/money.svg',
-            'fa-money-class',
-            'Monetary Value',
-            `${dollarValue}`
-          );
-
-          rewardsContainer.appendChild(downloadRewardsElement);
-          rewardsContainer.appendChild(printProfileRewardsElement);
-          rewardsContainer.appendChild(monetaryValueElement);
-
-          modelInfoContainer.appendChild(rewardsContainer);
-
-          if (modelData.contest && modelData.contest.contestName) {
-            const contestElement = createStyledElementWithIcon(
-              'icons/contest.svg',
-              'fa-contest-class',
-              'Contest',
-              modelData.contest.contestName
-            );
-            modelInfoContainer.appendChild(contestElement);
-          }
-
-          const progressBarContainer = document.createElement('div');
-          progressBarContainer.style.width = '100%';
-          progressBarContainer.style.backgroundColor = '#e0e0e0';
-          progressBarContainer.style.borderRadius = '8px';
-          progressBarContainer.style.height = '10px';
-          const progressBar = document.createElement('div');
-          progressBar.style.height = '10px';
-          progressBar.style.backgroundColor = '#4CAF50';
-          progressBar.style.borderRadius = '8px';
-          progressBar.style.width = '0%';
-          progressBarContainer.appendChild(progressBar);
-          const downloadsRemaining = document.createElement('span');
-          downloadsRemaining.style.fontSize = '12px';
-          downloadsRemaining.style.color = '#898989';
-          downloadsRemaining.style.paddingLeft = '8px';
-          const totalDownloads = modelData.downloadCount + modelData.printCount * 2;
-          updateProgressBar(progressBar, totalDownloads, downloadsRemaining);
-          modelInfoContainer.appendChild(progressBarContainer);
-          modelInfoContainer.appendChild(downloadsRemaining);
-        } else {
-          console.error('Could not find the model info container on the page.');
-        }
-      } else {
-        console.error('Model data not found or does not match the model ID.');
-      }
-    })
-    .catch((error) => console.error('Error fetching model data:', error));
-}
-
-function getCurrentLanguage() {
-  const pathParts = window.location.pathname.split('/');
-  return pathParts[1] === 'en' || pathParts[1] === 'zh' ? pathParts[1] : 'en';
-}
-
-function checkPageTypeAndLoadData() {
-  const makerMatch = window.location.href.match(
-    /https:\/\/(www\.)?(makerworld\.com|makerworld\.com\.cn)\/(en|zh)\/@(\w+)/
+async function loadModelPage(page) {
+  const { design } = await getPageProps(
+    `/${page.lang}/models/${page.modelId}`,
+    (props) => props.design?.id === page.modelId
   );
-  const modelMatch = window.location.href.match(
-    /https:\/\/(www\.)?(makerworld\.com|makerworld\.com\.cn)\/(en|zh)\/models\/(\d+)/
-  );
+  page.designs.set(design.id, design);
+  renderPage();
+}
 
-  if (makerMatch) {
-    const handle = makerMatch[4];
-    const lang = makerMatch[3];
-    handleMakerPage(handle, lang);
-  } else if (modelMatch) {
-    const modelId = modelMatch[4];
-    const lang = modelMatch[3];
-    handleModelPage(modelId, lang);
+// Makes sure the container ends with the panel for the given design (or has none if there is no design).
+// MakerWorld reuses elements when lists are sorted or filtered, so an existing panel may be outdated.
+function syncPanel(container, design, createPanel) {
+  const panels = [...container.children].filter((child) => child.hasAttribute(PANEL_ATTRIBUTE));
+  const current = design && panels.find((panel) => panel.getAttribute(PANEL_ATTRIBUTE) === String(design.id));
+
+  panels.filter((panel) => panel !== current).forEach((panel) => panel.remove());
+  if (design && !current) {
+    container.appendChild(createPanel(design, currentPage.region));
+  }
+}
+
+function renderMakerCards(page) {
+  const cards = new Set();
+
+  document.querySelectorAll('a[href*="/models/"]').forEach((link) => {
+    const linkedPage = parsePage(link.pathname);
+    const card = link.parentElement;
+
+    // Only the cover link sits directly in the card. Links to a print profile are not about the whole design.
+    if (linkedPage?.type !== 'model' || link.hash.startsWith('#profileId') || !card || cards.has(card)) {
+      return;
+    }
+    if (!link.dataset.trackid && !card.dataset.trackid && !link.querySelector('img')) {
+      return;
+    }
+
+    cards.add(card);
+    syncPanel(card, page.designs.get(linkedPage.modelId), createCardPanel);
+  });
+}
+
+function renderModelPanel(page) {
+  // The page has a desktop and a mobile version of this box, only one of which is visible
+  document.querySelectorAll('.profile-module-box').forEach((container) => {
+    syncPanel(container, page.designs.get(page.modelId), createModelPanel);
+  });
+}
+
+function renderPage() {
+  if (!currentPage || currentPage.designs.size === 0) {
+    return;
+  }
+
+  if (currentPage.type === 'maker') {
+    renderMakerCards(currentPage);
+  } else {
+    renderModelPanel(currentPage);
+  }
+}
+
+let currentPage = null;
+
+async function checkPageTypeAndLoadData() {
+  const page = parsePage(window.location.pathname);
+  const key = page && [page.type, page.lang, page.handle || page.modelId].join('/');
+
+  // Switching between the tabs of a maker page changes the URL, but not the data
+  if (key && key === currentPage?.key) {
+    return;
+  }
+
+  document.querySelectorAll(`[${PANEL_ATTRIBUTE}]`).forEach((panel) => panel.remove());
+  currentPage = page && { ...page, key, designs: new Map() };
+  if (!page) {
+    return;
+  }
+
+  const loadingPage = currentPage;
+  try {
+    loadingPage.region = await getStoredRegion();
+    await (loadingPage.type === 'maker' ? loadMakerPage(loadingPage) : loadModelPage(loadingPage));
+  } catch (error) {
+    console.error('Error loading MakerWorld data:', error);
   }
 }
 
 checkPageTypeAndLoadData();
 
-let lastPath = window.location.pathname + window.location.search;
+// MakerWorld loads cards while scrolling and navigates without reloading, so keep the page in sync.
+// Changes are handled in batches; rendering again when everything is in place changes nothing.
+let isUpdateScheduled = false;
 
-setInterval(() => {
-  const currentPath = window.location.pathname + window.location.search;
-
-  if (currentPath !== lastPath) {
-    lastPath = currentPath;
-    checkPageTypeAndLoadData();
+new MutationObserver(() => {
+  if (isUpdateScheduled) {
+    return;
   }
-}, 1000);
+
+  isUpdateScheduled = true;
+  setTimeout(() => {
+    isUpdateScheduled = false;
+    checkPageTypeAndLoadData();
+    renderPage();
+  }, 200);
+}).observe(document.body, { childList: true, subtree: true });
+
+// Going to a page that is already rendered may not change the document
+setInterval(checkPageTypeAndLoadData, 1000);

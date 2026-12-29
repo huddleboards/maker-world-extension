@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "An Unofficial MakerWorld Assistant",
   "description": "A simple extension adds additional functionality to the Maker World website for designers.",
-  "version": "1.7",
+  "version": "1.8",
   "host_permissions": ["https://makerworld.com/*", "https://makerworld.com.cn/*"],
   "permissions": ["storage", "activeTab"],
   "action": {
@@ -16,7 +16,7 @@
   "content_scripts": [
     {
       "matches": ["https://makerworld.com/*", "https://makerworld.com.cn/*"],
-      "js": ["content.js", "popup.js"]
+      "js": ["content.js"]
     }
   ],
   "icons": {
