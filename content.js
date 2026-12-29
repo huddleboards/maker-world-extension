@@ -346,8 +346,26 @@ function getConversionRate(region) {
   return rates[region] || rates['Global'];
 }
 
+// Requests a path on the current site, trying again when the connection drops for a moment
+async function fetchWithRetry(path) {
+  const retryDelays = [1000, 3000];
+
+  for (;;) {
+    try {
+      return await fetch(`${window.location.origin}${path}`);
+    } catch (error) {
+      // fetch only throws if there was no response at all; HTTP errors are left to the caller
+      if (retryDelays.length === 0) {
+        throw error;
+      }
+      const delay = retryDelays.shift();
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 async function fetchJson(path) {
-  const response = await fetch(`${window.location.origin}${path}`);
+  const response = await fetchWithRetry(path);
   if (!response.ok) {
     throw new Error(`Error fetching ${path}: ${response.status}`);
   }
@@ -368,7 +386,7 @@ async function getPageProps(path, isMatch) {
     return loadedProps;
   }
 
-  const response = await fetch(`${window.location.origin}${path}`);
+  const response = await fetchWithRetry(path);
   if (!response.ok) {
     throw new Error(`Error fetching page data: ${response.status}`);
   }
@@ -397,9 +415,17 @@ async function fetchAllPages(path, onHits) {
   } while (offset < total);
 }
 
+// MakerWorld only gives designs a hot score for about 19 weeks. The limit is a bit higher to be safe.
+const HOT_SCORE_MAX_AGE_DAYS = 180;
+
+function canHaveHotScore(design) {
+  const ageInDays = (Date.now() - new Date(design.publishTime || design.createTime)) / (24 * 60 * 60 * 1000);
+  return design.hasLike && !(ageInDays > HOT_SCORE_MAX_AGE_DAYS);
+}
+
 // Adds the hot score, which MakerWorld only returns in the visitor's own list of liked designs
 async function addHotScores(page) {
-  const missing = new Set([...page.designs.values()].filter((design) => design.hasLike).map((design) => design.id));
+  const missing = new Set([...page.designs.values()].filter(canHaveHotScore).map((design) => design.id));
   if (missing.size === 0) {
     return;
   }
