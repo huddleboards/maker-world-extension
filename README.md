@@ -8,8 +8,8 @@ This is an unofficial Chrome extension that adds additional functionality to the
 
 ## Features
 
-- **Hot Score**: Displays the Hot Score for each design if available.
-- **Reward Points**: Shows the Reward Points earned based on the download and print counts.
+- **Hot Score**: Displays the score MakerWorld uses for its Trending list. It is only available for recent designs that you have liked.
+- **Reward Points**: Estimates the Reward Points earned from downloads, prints and print profiles, and shows the points earned from boosts. MakerWorld does not publish its current formula, so numbers starting with `~` are estimates and individual models can earn considerably more or less.
 - **Gift Card Value**: Estimates the approximate monetary value (in dollars) of the earned Reward Points.
 - **Contest Name**: If the design is part of a contest, the contest name is displayed.
 - **Open** and **Download** buttons: Allows users to easily open or download the default instance of a design directly from the design card.

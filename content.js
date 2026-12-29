@@ -16,50 +16,53 @@ function parsePage(pathname) {
     : { type: 'model', lang, modelId: Number(match[3]) };
 }
 
-// Calculates the reward points based on download and print counts
-function calculatePoints(downloadCount, printCount) {
+// MakerWorld no longer publishes how many points a model earns. Since March 18, 2026 points are paid daily and
+// depend on factors that are not public, such as quality ratings and the age of the model:
+// https://makerworld.com/en/community/post/1676111
+//
+// The numbers below are therefore an estimate. They use the last published tiers, scaled to match the points
+// actually paid for models released after that change. Individual models can earn considerably more or less.
+const MODEL_TIERS = [
+  { upTo: 50, pointsPerDownload: 15 / 10 },
+  { upTo: 500, pointsPerDownload: 12 / 25 },
+  { upTo: 1000, pointsPerDownload: 20 / 50 },
+  { upTo: Infinity, pointsPerDownload: 30 / 100 },
+];
+const PROFILE_TIERS = [
+  { upTo: 50, pointsPerDownload: 3 / 10 },
+  { upTo: 500, pointsPerDownload: 3 / 25 },
+  { upTo: 1000, pointsPerDownload: 5 / 50 },
+  { upTo: Infinity, pointsPerDownload: 8 / 100 },
+];
+const MODEL_SCALE = { regular: 0.6, exclusive: 0.95 };
+const PROFILE_SCALE = { regular: 0.7, exclusive: 0.8 };
+
+// Points per boost are published: https://makerworld.com/en/faq
+const POINTS_PER_BOOST = { regular: 12, exclusive: 15 };
+
+// Adds up the points of every tier reached. A successful print counts as two downloads.
+function calculateTierPoints(tiers, { downloadCount, printCount }) {
   const totalDownloads = downloadCount + printCount * 2;
   let points = 0;
+  let tierStart = 0;
 
-  if (totalDownloads <= 50) {
-    points += Math.floor(totalDownloads / 10) * 15;
-  } else if (totalDownloads <= 500) {
-    points += 5 * 15 + Math.floor((totalDownloads - 50) / 25) * 12;
-  } else if (totalDownloads <= 1000) {
-    points += 5 * 15 + 18 * 12 + Math.floor((totalDownloads - 500) / 50) * 20;
-  } else {
-    points += 5 * 15 + 18 * 12 + 10 * 20 + Math.floor((totalDownloads - 1000) / 100) * 30;
-  }
+  tiers.forEach(({ upTo, pointsPerDownload }) => {
+    points += Math.max(0, Math.min(totalDownloads, upTo) - tierStart) * pointsPerDownload;
+    tierStart = upTo;
+  });
 
   return points;
 }
 
-// Function to calculate and return the print profile score for the current user
-function calculatePrintProfileScore(design) {
-  let totalPoints = 0;
-
-  (design.instances || []).forEach((instance) => {
-    const averageRating = instance.ratingScoreTotal / instance.ratingCount;
-
-    if (instance.instanceCreator.uid === design.designCreator.uid && averageRating >= 4) {
-      let instancePoints = 0;
-      const downloadsEquivalent = instance.downloadCount + instance.printCount * 2;
-
-      if (downloadsEquivalent <= 50) {
-        instancePoints += Math.floor(downloadsEquivalent / 10) * 3;
-      } else if (downloadsEquivalent <= 500) {
-        instancePoints += 5 * 3 + Math.floor((downloadsEquivalent - 50) / 25) * 3;
-      } else if (downloadsEquivalent <= 1000) {
-        instancePoints += 5 * 3 + 18 * 3 + Math.floor((downloadsEquivalent - 500) / 50) * 5;
-      } else {
-        instancePoints += 5 * 3 + 18 * 3 + 10 * 5 + Math.floor((downloadsEquivalent - 1000) / 100) * 8;
-      }
-
-      totalPoints += instancePoints;
-    }
-  });
-
-  return totalPoints;
+// Adds up the points of the designer's own print profiles. Profiles only earn points with a rating of 4 or higher.
+function calculateProfileTierPoints(design) {
+  return (design.instances || [])
+    .filter(
+      (instance) =>
+        instance.instanceCreator?.uid === design.designCreator?.uid &&
+        instance.ratingScoreTotal / instance.ratingCount >= 4
+    )
+    .reduce((points, instance) => points + calculateTierPoints(PROFILE_TIERS, instance), 0);
 }
 
 const svgCache = new Map();
@@ -152,14 +155,55 @@ function createButtonElementWithIcon(svgFilePath, buttonText, onClickCallback) {
 // Calculates the reward points of a design and their approximate gift card value
 function calculateRewards(design, region) {
   const { points, rate } = getConversionRate(region);
-  const downloadPoints = calculatePoints(design.downloadCount, design.printCount);
-  const printProfilePoints = calculatePrintProfileScore(design);
+  const type = design.isExclusive ? 'exclusive' : 'regular';
+
+  // Lists of designs have the number of boosts in boostCnt, model pages in boostInfo
+  const boostCount = design.boostCnt ?? design.boostInfo?.total ?? 0;
+
+  const downloadPoints = Math.round(calculateTierPoints(MODEL_TIERS, design) * MODEL_SCALE[type]);
+  const printProfilePoints = Math.round(calculateProfileTierPoints(design) * PROFILE_SCALE[type]);
+  const boostPoints = boostCount * POINTS_PER_BOOST[type];
 
   return {
     downloadPoints,
     printProfilePoints,
-    dollarValue: (((downloadPoints + printProfilePoints) / points) * rate).toFixed(2),
-    totalDownloads: design.downloadCount + design.printCount * 2,
+    boostPoints,
+    giftCardValue: (((downloadPoints + printProfilePoints + boostPoints) / points) * rate).toFixed(2),
+  };
+}
+
+// Creates the elements showing the points and value of a design. Estimated numbers start with "~".
+function createRewardElements(design, region) {
+  const { downloadPoints, printProfilePoints, boostPoints, giftCardValue } = calculateRewards(design, region);
+
+  return {
+    money: createStyledElementWithIcon(
+      'icons/money.svg',
+      'fa-money-class',
+      'Estimated Gift Card Value',
+      `~${giftCardValue}`
+    ),
+    downloads: createStyledElementWithIcon(
+      'icons/download.svg',
+      'fa-download-class',
+      'Estimated Download Rewards',
+      `~${downloadPoints}`,
+      'points'
+    ),
+    profiles: createStyledElementWithIcon(
+      'icons/print.svg',
+      'fa-print-class',
+      'Estimated Print Profile Rewards',
+      `~${printProfilePoints}`,
+      'points'
+    ),
+    boosts: createStyledElementWithIcon(
+      'icons/boost.svg',
+      'fa-boost-class',
+      'Boost Rewards',
+      boostPoints,
+      'points'
+    ),
   };
 }
 
@@ -188,33 +232,9 @@ async function fetchDefaultInstanceFile(design, callback) {
   }
 }
 
-function createProgressElements(totalDownloads) {
-  const progressBarContainer = document.createElement('div');
-  progressBarContainer.style.width = '100%';
-  progressBarContainer.style.backgroundColor = '#e0e0e0';
-  progressBarContainer.style.borderRadius = '8px';
-  progressBarContainer.style.height = '10px';
-
-  const progressBar = document.createElement('div');
-  progressBar.style.height = '10px';
-  progressBar.style.backgroundColor = '#4CAF50';
-  progressBar.style.borderRadius = '8px';
-  progressBar.style.width = '0%';
-  progressBarContainer.appendChild(progressBar);
-
-  const downloadsRemaining = document.createElement('span');
-  downloadsRemaining.style.fontSize = '12px';
-  downloadsRemaining.style.color = '#898989';
-  downloadsRemaining.style.paddingLeft = '8px';
-
-  updateProgressBar(progressBar, totalDownloads, downloadsRemaining);
-
-  return [progressBarContainer, downloadsRemaining];
-}
-
 // Creates the panel with additional information shown on a design card
 function createCardPanel(design, region) {
-  const { downloadPoints, printProfilePoints, dollarValue, totalDownloads } = calculateRewards(design, region);
+  const rewards = createRewardElements(design, region);
 
   const gridContainer = document.createElement('div');
   gridContainer.setAttribute(PANEL_ATTRIBUTE, design.id);
@@ -242,14 +262,7 @@ function createCardPanel(design, region) {
   downloadButton.style.justifySelf = 'end';
   gridContainer.appendChild(downloadButton);
 
-  const monetaryValueElement = createStyledElementWithIcon(
-    'icons/money.svg',
-    'fa-money-class',
-    'Monetary Value',
-    `${dollarValue}`
-  );
-  monetaryValueElement.style.justifySelf = 'start';
-  gridContainer.appendChild(monetaryValueElement);
+  gridContainer.appendChild(rewards.money);
 
   if (design.hotScore && design.hotScore > 0) {
     const hotScoreElement = createStyledElementWithIcon(
@@ -265,25 +278,8 @@ function createCardPanel(design, region) {
     gridContainer.appendChild(document.createElement('div'));
   }
 
-  const downloadRewardsElement = createStyledElementWithIcon(
-    'icons/download.svg',
-    'fa-download-class',
-    'Download Rewards',
-    downloadPoints,
-    'points'
-  );
-  downloadRewardsElement.style.justifySelf = 'start';
-
-  const printProfileRewardsElement = createStyledElementWithIcon(
-    'icons/print.svg',
-    'fa-download-class',
-    'Profile Rewards',
-    printProfilePoints,
-    'points'
-  );
-  printProfileRewardsElement.style.justifySelf = 'end';
-
-  gridContainer.append(downloadRewardsElement, printProfileRewardsElement, ...createProgressElements(totalDownloads));
+  rewards.profiles.style.justifySelf = 'end';
+  gridContainer.append(rewards.downloads, rewards.profiles, rewards.boosts);
 
   if (design.contest && design.contest.contestName) {
     const contestElement = createStyledElementWithIcon(
@@ -301,7 +297,7 @@ function createCardPanel(design, region) {
 
 // Creates the panel with additional information shown on a model page
 function createModelPanel(design, region) {
-  const { downloadPoints, printProfilePoints, dollarValue, totalDownloads } = calculateRewards(design, region);
+  const rewards = createRewardElements(design, region);
 
   const panel = document.createElement('div');
   panel.setAttribute(PANEL_ATTRIBUTE, design.id);
@@ -312,23 +308,7 @@ function createModelPanel(design, region) {
   rewardsContainer.style.justifyContent = 'space-between';
   rewardsContainer.style.alignItems = 'center';
   rewardsContainer.style.marginBottom = '8px';
-  rewardsContainer.append(
-    createStyledElementWithIcon(
-      'icons/download.svg',
-      'fa-download-class',
-      'Download Rewards',
-      downloadPoints,
-      'points'
-    ),
-    createStyledElementWithIcon(
-      'icons/print.svg',
-      'fa-print-class',
-      'Print Profile Rewards',
-      printProfilePoints,
-      'points'
-    ),
-    createStyledElementWithIcon('icons/money.svg', 'fa-money-class', 'Monetary Value', `${dollarValue}`)
-  );
+  rewardsContainer.append(rewards.downloads, rewards.profiles, rewards.boosts, rewards.money);
   panel.appendChild(rewardsContainer);
 
   if (design.contest && design.contest.contestName) {
@@ -337,53 +317,9 @@ function createModelPanel(design, region) {
     );
   }
 
-  panel.append(...createProgressElements(totalDownloads));
-
   return panel;
 }
 
-function updateProgressBar(progressBar, totalDownloads, downloadsRemaining) {
-  let nextMilestone, milestoneGap, previousMilestone;
-
-  if (totalDownloads <= 50) {
-    nextMilestone = Math.ceil(totalDownloads / 10) * 10;
-    previousMilestone = Math.floor(totalDownloads / 10) * 10;
-    milestoneGap = 10;
-  } else if (totalDownloads <= 500) {
-    nextMilestone = Math.ceil((totalDownloads - 50) / 25) * 25 + 50;
-    previousMilestone = Math.floor((totalDownloads - 50) / 25) * 25 + 50;
-    milestoneGap = 25;
-  } else if (totalDownloads <= 1000) {
-    nextMilestone = Math.ceil((totalDownloads - 500) / 50) * 50 + 500;
-    previousMilestone = Math.floor((totalDownloads - 500) / 50) * 50 + 500;
-    milestoneGap = 50;
-  } else {
-    nextMilestone = Math.ceil((totalDownloads - 1000) / 100) * 100 + 1000;
-    previousMilestone = Math.floor((totalDownloads - 1000) / 100) * 100 + 1000;
-    milestoneGap = 100;
-  }
-
-  // Calculate progress percentage
-  let progressPercentage;
-  if (totalDownloads === previousMilestone) {
-    progressPercentage = 0; // At the start of a new milestone
-  } else {
-    progressPercentage = ((totalDownloads - previousMilestone) / milestoneGap) * 100;
-  }
-
-  // Ensure the progress bar is never completely empty (for visual feedback)
-  progressBar.style.width = `${Math.max(progressPercentage, 1)}%`;
-
-  // Update the downloads remaining text
-  if (downloadsRemaining) {
-    const remaining = nextMilestone - totalDownloads;
-    if (remaining === 0) {
-      downloadsRemaining.textContent = 'Milestone reached!';
-    } else {
-      downloadsRemaining.textContent = `${remaining} more to go`;
-    }
-  }
-}
 async function getStoredRegion() {
   return new Promise((resolve) => {
     chrome.storage.local.get('selectedRegion', (data) => {
@@ -393,6 +329,7 @@ async function getStoredRegion() {
   });
 }
 
+// Gift card prices in the MakerWorld points shop, checked on December 28, 2026
 function getConversionRate(region) {
   const rates = {
     US: { points: 490, rate: 40, symbol: '$' },
@@ -401,6 +338,8 @@ function getConversionRate(region) {
     CA: { points: 504, rate: 55, symbol: 'C$' },
     AU: { points: 511, rate: 65, symbol: 'A$' },
     JP: { points: 502, rate: 5300, symbol: '¥' },
+    KR: { points: 490, rate: 58000, symbol: '₩' },
+    ASIA: { points: 490, rate: 40, symbol: '$' },
     Global: { points: 490, rate: 40, symbol: '$' },
   };
 
